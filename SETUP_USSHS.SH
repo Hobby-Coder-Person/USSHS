@@ -1,19 +1,16 @@
 #!/bin/bash
 # ==============================================================================
-# SSH Interactive Dashboard Installer - Ultimate Edition
-# Supports: Debian, Ubuntu, Arch, Fedora, RHEL, CachyOS, Alpine, etc.
+# SSH Interactive Dashboard Installer - V4 (The Fish Bridge Fix)
+# Supports: Debian, Ubuntu, Arch, Fedora, CachyOS, Fish, Zsh, Bash
 # ==============================================================================
 
-# Strict Bash Mode: Stop on errors, undefined variables, and pipe failures
 set -euo pipefail
 
-# --- Helper Functions ---
 INFO()  { echo -e "\e[1;34m[INFO]\e[0m $1"; }
 WARN()  { echo -e "\e[1;33m[WARN]\e[0m $1"; }
 ERROR() { echo -e "\e[1;31m[ERROR]\e[0m $1"; exit 1; }
 SUCCESS() { echo -e "\e[1;32m[SUCCESS]\e[0m $1"; }
 
-# --- Privilege Check ---
 if [[ "$EUID" -ne 0 ]]; then
     ERROR "This script must be run as root. Please use sudo."
 fi
@@ -26,19 +23,24 @@ INFO "Starting Enterprise SSH Dashboard Setup..."
 INFO "Deploying legal warning banner to /etc/ssh/sshd_banner..."
 
 cat << 'EOF' > /etc/ssh/sshd_banner
-WARNING: AUTHORIZED ACCESS ONLY
 
-This system is for the use of authorized users only. Individuals using
-this computer system without authority, or in excess of their authority,
-are subject to having all of their activities on this system monitored
-and recorded by system personnel.
+WARNING: AUTHORIZED PERSONNEL ONLY
 
-Anyone using this system expressly consents to such monitoring and
-is advised that if such monitoring reveals possible evidence of
-criminal activity, system personnel may provide the evidence of such
-monitoring to domestic and foreign law enforcement officials.
+This system is for the use of authorized personnel only.
+Individuals using this computer system are subject to having
+all of their activities on this system monitored and recorded.
 
-DISCONNECT IMMEDIATELY if you do not agree to the conditions stated.
+Anyone using this system expressly consents to such monitoring,
+and is advised that if possible evidence of criminal activity
+is found, that system personnel may provide the evidence
+to domestic and foreign law enforcement officials.
+
+Unauthorized access is a violation of applicable national laws and
+international treaties. Violators may be subject to criminal prosecution,
+extradition and civil liability in any relevant jurisdiction.
+
+DISCONNECT IMMEDIATELY if you do not agree to the conditions stated in this warning.
+
 EOF
 
 # ==========================================
@@ -49,8 +51,9 @@ INFO "Generating dynamic dashboard script at /etc/profile.d/99-sysinfo-dashboard
 cat << 'EOF' > /etc/profile.d/99-sysinfo-dashboard.sh
 #!/bin/bash
 
-# Exit immediately if not running interactively (Protects SCP/SFTP/Ansible)
-[[ $- == *i* ]] || return 0
+# Guard: Exit if non-interactive (Protects SCP/SFTP)
+# UNLESS explicitly forced by a wrapper (like the Fish bridge)
+[[ $- == *i* || -n "$FORCE_DASHBOARD" ]] || { return 0 2>/dev/null || exit 0; }
 
 # --- Colors ---
 C_RST='\e[0m'
@@ -63,7 +66,6 @@ C_GRY='\e[1;30m'
 # --- Metrics Gathering (with safe fallbacks) ---
 HOSTNAME=$(hostname 2>/dev/null || echo "Unknown")
 
-# Uptime: Fallback to parsing /proc/uptime if 'uptime -p' fails
 if command -v uptime >/dev/null 2>&1 && uptime -p >/dev/null 2>&1; then
     UPTIME=$(uptime -p | sed 's/up //')
 else
@@ -72,12 +74,10 @@ fi
 
 LOAD=$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "N/A")
 
-# Memory: Parse carefully to avoid missing data
 MEM_USED=$(free -m 2>/dev/null | awk '/^Mem:/ {print $3}' || echo "0")
 MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || echo "1")
 MEM_PCT=$(( MEM_TOTAL > 0 ? (100 * MEM_USED / MEM_TOTAL) : 0 ))
 
-# Disk: Use POSIX output (-P) to prevent line wrapping on long overlayfs names
 DISK_USED=$(df -hP / 2>/dev/null | awk 'NR==2 {print $3}' || echo "0")
 DISK_TOTAL=$(df -hP / 2>/dev/null | awk 'NR==2 {print $2}' || echo "1")
 DISK_PCT=$(df -hP / 2>/dev/null | awk 'NR==2 {print $5}' | tr -d '%' || echo "0")
@@ -111,73 +111,56 @@ EOF
 chmod +x /etc/profile.d/99-sysinfo-dashboard.sh
 
 # ==========================================
-# 3. Silence OS Defaults & Fetch Tools
+# 3. Dynamic Hijack (Silence OS Defaults & Fetch Tools)
 # ==========================================
-INFO "Silencing default Distro MOTDs..."
+INFO "Configuring Dynamic Overrides for Distro greetings..."
+
+# Debian/Ubuntu MOTD Suppressions
 [ -d /etc/update-motd.d ] && chmod -x /etc/update-motd.d/* 2>/dev/null || true
 touch /etc/hushlogin
 
-INFO "Hunting down and neutralizing fastfetch/neofetch configs..."
+# Bash/Zsh Fetch Hijack
+cat << 'EOF' > /etc/profile.d/98-ssh-fetch-override.sh
+if [[ -n "$SSH_CLIENT" || -n "$SSH_TTY" ]]; then
+    function fastfetch() { :; }
+    function neofetch() { :; }
+fi
+EOF
 
-# Function to safely comment out lines in a file if it exists and is a regular file
-disable_fetch() {
-    local target_file="$1"
-    if [[ -f "$target_file" && ! -L "$target_file" ]]; then
-        sed -i 's/^[[:space:]]*fastfetch/# fastfetch disabled by dashboard script/g' "$target_file"
-        sed -i 's/^[[:space:]]*neofetch/# neofetch disabled by dashboard script/g' "$target_file"
-    fi
-}
+# Fish Fetch Hijack & Dashboard Bridge
+mkdir -p /etc/fish/conf.d/
+cat << 'EOF' > /etc/fish/conf.d/99-ssh-dashboard.fish
+# Only execute for interactive SSH sessions
+if status is-interactive; and set -q SSH_CLIENT
+    # Hijack and neutralize fetch commands for this session only
+    function fastfetch; end
+    function neofetch; end
 
-# Directories to search
-GLOBAL_DIRS=("/etc/profile.d" "/etc/fish/conf.d")
-for d in "${GLOBAL_DIRS[@]}"; do
-    if [[ -d "$d" ]]; then
-        for f in "$d"/*; do disable_fetch "$f"; done
-    fi
-done
-
-# Individual specific files (System, Root, Skel)
-SPECIFIC_FILES=(
-    "/etc/bash.bashrc" "/etc/profile" "/etc/fish/config.fish"
-    "/root/.bashrc" "/root/.zshrc" "/root/.config/fish/config.fish"
-    "/etc/skel/.bashrc" "/etc/skel/.zshrc" "/etc/skel/.config/fish/config.fish"
-)
-for f in "${SPECIFIC_FILES[@]}"; do disable_fetch "$f"; done
-
-# Safely iterate through all active user home directories
-while IFS=: read -r user pass uid gid info home shell; do
-    if [[ -d "$home" && "$uid" -ge 1000 ]]; then
-        disable_fetch "$home/.bashrc"
-        disable_fetch "$home/.zshrc"
-        disable_fetch "$home/.config/fish/config.fish"
-    fi
-done < /etc/passwd
+    # Execute the custom Bash dashboard and FORCE it to bypass the non-interactive block
+    if test -f /etc/profile.d/99-sysinfo-dashboard.sh
+        env FORCE_DASHBOARD=1 bash /etc/profile.d/99-sysinfo-dashboard.sh
+    end
+end
+EOF
 
 # ==========================================
 # 4. Safe SSH Configuration Injection
 # ==========================================
-INFO "Injecting SSH Daemon rules (Idempotent)..."
+INFO "Injecting OpenSSH 9.8+ Compliant Rules..."
 SSHD_CONFIG="/etc/ssh/sshd_config"
 
-# Create a backup just in case
 cp -a "$SSHD_CONFIG" "${SSHD_CONFIG}.bak_$(date +%s)"
 
-# Remove our custom block if it already exists (Idempotency)
 sed -i '/^# --- BEGIN SSH DASHBOARD ---$/,/^# --- END SSH DASHBOARD ---$/d' "$SSHD_CONFIG"
-
-# Also clear out any raw PrintMotd/Banner rules floating around from older scripts
 sed -i '/^[[:space:]]*Banner /d' "$SSHD_CONFIG"
 sed -i '/^[[:space:]]*PrintMotd /d' "$SSHD_CONFIG"
 sed -i '/^[[:space:]]*PrintLastLog /d' "$SSHD_CONFIG"
 
-# Inject the clean block
 cat << 'EOF' >> "$SSHD_CONFIG"
 
 # --- BEGIN SSH DASHBOARD ---
-# Managed by automated setup script
 Banner /etc/ssh/sshd_banner
 PrintMotd no
-PrintLastLog no
 # --- END SSH DASHBOARD ---
 EOF
 
